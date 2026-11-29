@@ -5,7 +5,8 @@ import {
   doc, collection, setDoc, updateDoc, getDocs, onSnapshot, query, where,
   serverTimestamp, Timestamp, writeBatch,
 } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js";
-import { ref, getDownloadURL } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-storage.js";
+import { ref, getDownloadURL, uploadBytes } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-storage.js";
+import { compress } from "./photos.js";
 import {
   auth, db, storage, AREAS, h, toast, normCode, sha256, subId, latestByArea, fmt,
   fingerprint, statusBadge, RESULT_LABEL, itemsFor, outstandingItems, APP_VERSION, photoLink,
@@ -468,6 +469,7 @@ async function defectsInner(quiet) {
         f.edits ? h("span", { class: "warn-text small" }, ` · edited by ${f.editedByName}, ${fmt(f.editedAt)}`) : null,
         h("button", { class: "link small noprint", onclick: () => { S.editing = key; defects(true); } }, " Edit")),
       bigPhotos(m.photos.filter((p) => p.itemId === f.itemId && !p.addendumId), f.sub.id),
+      h("button", { class: "btn small noprint", onclick: () => ownerAddPhoto(f.sub.id, f.itemId) }, "Add photo"),
       ...later.map((ad) => h("div", { class: "later" },
         S.editing === `ad:${ad.id}` ? editLater(f.sub.id, ad) : h("p", {}, h("b", {}, "Later note: "), ad.text,
           h("span", { class: "muted small" }, ` — ${ad.byName}, ${fmt(ad.createdAt)}`),
@@ -488,6 +490,33 @@ async function defectsInner(quiet) {
       h("button", { onclick: () => window.print() }, "Print / PDF")),
     h("h2", { class: "print-only" }, `Defects list — ${new Date().toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" })} — ${S.showClosed ? "all" : "open"} defects (${shown.length})`),
     ...(shown.length ? cards : [h("p", { class: "muted" }, found.length ? "No open defects." : "No defects recorded.")]));
+}
+
+// Your own photos on a defect: compressed, uploaded with a small thumbnail, and recorded
+// as taken by "Owner".
+function ownerAddPhoto(sid, itemId) {
+  const input = h("input", { type: "file", accept: "image/*", multiple: true, hidden: true });
+  input.addEventListener("change", async () => {
+    const files = [...input.files];
+    if (!files.length) return;
+    toast(`Uploading ${files.length} photo${files.length > 1 ? "s" : ""}…`, 6000);
+    const meta = { contentType: "image/jpeg", cacheControl: "private, max-age=31536000" };
+    try {
+      for (const f of files) {
+        const pref = doc(collection(db, "submissions", sid, "photos"));
+        const path = `photos/${sid}/${auth.currentUser.uid}_${pref.id}.jpg`;
+        const full = await compress(f);
+        await uploadBytes(ref(storage, path.replace(/\.jpg$/, "_t.jpg")), await compress(f, 360, 0.7), meta);
+        await uploadBytes(ref(storage, path), full, meta);
+        await setDoc(pref, { itemId, addendumId: "", path, by: auth.currentUser.uid, byName: "Owner",
+          takenAt: new Date(f.lastModified || Date.now()), source: "gallery", uploadedAt: serverTimestamp() });
+      }
+      toast("Photo added."); defects(true);
+    } catch (e) {
+      toast(/unauthorized|permission/.test(e.code || "") ? "Not added — publish the latest firestore.rules and storage.rules first." : "Not added: " + (e.code || e.message), 6000);
+    }
+  });
+  input.click();
 }
 
 async function ownerRemovePhoto(sid, p) {

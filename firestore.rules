@@ -232,6 +232,15 @@ service cloud.firestore {
           && request.resource.data.byName == myName()
           && request.resource.data.source in ['camera', 'gallery']
           && request.resource.data.uploadedAt == request.time;
+        // The owner adding their own photo (for example to clarify a defect).
+        allow create: if isOwner()
+          && exists(/databases/$(database)/documents/submissions/$(sid))
+          && request.resource.data.keys().hasOnly(['itemId', 'addendumId', 'path', 'by', 'byName', 'takenAt', 'source', 'uploadedAt'])
+          && request.resource.data.path == 'photos/' + sid + '/' + request.auth.uid + '_' + pid + '.jpg'
+          && request.resource.data.by == request.auth.uid
+          && request.resource.data.byName == 'Owner'
+          && request.resource.data.source in ['camera', 'gallery']
+          && request.resource.data.uploadedAt == request.time;
         // "Remove" hides a photo; the file and record stay for the owner.
         allow update: if request.resource.data.diff(resource.data).affectedKeys().hasOnly(['removed', 'removedBy', 'removedByName', 'removedAt'])
           && request.resource.data.removed == true
