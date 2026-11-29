@@ -444,8 +444,14 @@ async function defectsInner() {
 
 // ---------- Code word ----------
 async function access() {
-  const sessions = (await getDocs(collection(db, "sessions"))).docs.map((d) => d.data())
-    .sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
+  // Last time each sign-in actually submitted something (rooms, later checks), from the
+  // stored submissions. Signing in happens once per phone, so it says little on its own.
+  const lastBy = {};
+  const note = (uid, ts) => { if (uid && ts && (!lastBy[uid] || ts.seconds > lastBy[uid].seconds)) lastBy[uid] = ts; };
+  S.subs.forEach((x) => note(x.submittedBy, x.submittedAt));
+  (S.later || []).forEach((x) => note(x.by, x.at));
+  const sessions = (await getDocs(collection(db, "sessions"))).docs.map((d) => ({ uid: d.id, ...d.data() }))
+    .sort((a, b) => ((lastBy[b.uid] || b.createdAt)?.seconds || 0) - ((lastBy[a.uid] || a.createdAt)?.seconds || 0));
   const now = Date.now();
   const issue = h("button", { class: "primary" }, "Issue new code word");
   const shown = h("div");
@@ -483,9 +489,12 @@ async function access() {
     issue, shown,
     h("h3", {}, "Code words"),
     h("table", {}, h("thead", {}, h("tr", {}, ...["Code", "Issued", "Expires", "Status", ""].map((x) => h("th", {}, x)))), h("tbody", {}, ...codeRows)),
-    h("h3", {}, "Sign-ins"),
-    h("table", {}, h("thead", {}, h("tr", {}, ...["Name", "When", "Code", "Device"].map((x) => h("th", {}, x)))),
-      h("tbody", {}, ...sessions.map((s) => h("tr", {}, h("td", {}, s.name), h("td", {}, fmt(s.createdAt)), h("td", {}, hintOf[s.codeHash] || "?"), h("td", { class: "small muted" }, (s.deviceId || "").slice(0, 8)))))));
+    h("h3", {}, "People and phones"),
+    h("p", { class: "muted small" }, "A row is added when someone types the code word on a phone. They then stay signed in on that phone for days, so “First signed in” doesn't change when they come back. “Last submitted” shows the latest room or check they submitted."),
+    h("table", {}, h("thead", {}, h("tr", {}, ...["Name", "First signed in on this phone", "Last submitted", "Code", "Phone"].map((x) => h("th", {}, x)))),
+      h("tbody", {}, ...sessions.map((s) => h("tr", {}, h("td", {}, s.name), h("td", {}, fmt(s.createdAt)),
+        h("td", {}, lastBy[s.uid] ? fmt(lastBy[s.uid]) : h("span", { class: "muted" }, "nothing submitted yet")),
+        h("td", {}, hintOf[s.codeHash] || "?"), h("td", { class: "small muted" }, (s.deviceId || "").slice(0, 8)))))));
 }
 
 // ---------- Export ----------
