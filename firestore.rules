@@ -48,6 +48,22 @@ service cloud.firestore {
         && existsAfter(/databases/$(database)/documents/submissions/$(sid)/history/$(d.lastEditId));
     }
 
+    // The owner clarifying a builder's note or verdict: same rules, recorded as "Owner",
+    // and always together with a history record of the original.
+    function validOwnerEdit(sid) {
+      let d = request.resource.data;
+      return isOwner()
+        && d.diff(resource.data).affectedKeys().hasOnly(['result', 'note', 'editedAt', 'editedBy', 'editedByName', 'edits', 'lastEditId'])
+        && d.result in ['pass', 'defect', 'na']
+        && d.note is string && d.note.size() <= 4000
+        && (d.result == 'pass' || d.note.size() > 0)
+        && d.editedBy == request.auth.uid
+        && d.editedByName == 'Owner'
+        && d.editedAt == request.time
+        && d.edits == resource.data.get('edits', 0) + 1
+        && existsAfter(/databases/$(database)/documents/submissions/$(sid)/history/$(d.lastEditId));
+    }
+
     // ---- Code words: owner only. Builders may look up one code by its hash
     // (they already know the code) to see its expiry date. ----
     match /codes/{h} {
@@ -128,7 +144,7 @@ service cloud.firestore {
           && request.resource.data.by == request.auth.uid
           && request.resource.data.byName == myName()
           && request.resource.data.updatedAt == request.time;
-        allow update: if validEdit(sid);
+        allow update: if validEdit(sid) || validOwnerEdit(sid);
         allow delete: if false;
 
         // The owner undoing a submission copies its answers into the new draft
@@ -162,7 +178,7 @@ service cloud.firestore {
           && request.resource.data.certName is string && request.resource.data.certName.size() >= 3
           && request.resource.data.certRole is string && request.resource.data.certRole.size() >= 2
           && request.resource.data.at == request.time;
-        allow update: if validEdit(sid);
+        allow update: if validEdit(sid) || validOwnerEdit(sid);
         allow delete: if false;
       }
 
@@ -174,6 +190,12 @@ service cloud.firestore {
           && request.resource.data.coll in ['results', 'supplements']
           && request.resource.data.by == request.auth.uid
           && request.resource.data.byName == myName()
+          && request.resource.data.at == request.time;
+        allow create: if isOwner()
+          && request.resource.data.keys().hasOnly(['itemId', 'coll', 'before', 'after', 'by', 'byName', 'at'])
+          && request.resource.data.coll in ['results', 'supplements']
+          && request.resource.data.by == request.auth.uid
+          && request.resource.data.byName == 'Owner'
           && request.resource.data.at == request.time;
         allow update, delete: if false;
       }
@@ -190,7 +212,13 @@ service cloud.firestore {
           && request.resource.data.by == request.auth.uid
           && request.resource.data.byName == myName()
           && request.resource.data.createdAt == request.time;
-        allow update, delete: if false;
+        // The owner may reword a note; the first original text is kept in originalText.
+        allow update: if isOwner()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['text', 'editedAt', 'originalText'])
+          && request.resource.data.text is string && request.resource.data.text.size() > 0 && request.resource.data.text.size() <= 4000
+          && request.resource.data.editedAt == request.time
+          && request.resource.data.originalText == resource.data.get('originalText', resource.data.text);
+        allow delete: if false;
       }
 
       // Photo records (the files live in Storage): append-only.
@@ -205,12 +233,12 @@ service cloud.firestore {
           && request.resource.data.source in ['camera', 'gallery']
           && request.resource.data.uploadedAt == request.time;
         // "Remove" hides a photo; the file and record stay for the owner.
-        allow update: if isBuilder()
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['removed', 'removedBy', 'removedByName', 'removedAt'])
+        allow update: if request.resource.data.diff(resource.data).affectedKeys().hasOnly(['removed', 'removedBy', 'removedByName', 'removedAt'])
           && request.resource.data.removed == true
           && request.resource.data.removedBy == request.auth.uid
-          && request.resource.data.removedByName == myName()
-          && request.resource.data.removedAt == request.time;
+          && request.resource.data.removedAt == request.time
+          && ((isOwner() && request.resource.data.removedByName == 'Owner')
+              || (isBuilder() && request.resource.data.removedByName == myName()));
         allow delete: if false;
       }
     }

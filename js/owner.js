@@ -365,8 +365,10 @@ async function reopen(sub, keep) {
 }
 
 // ---------- Defects ----------
-async function defects() {
-  try { await defectsInner(); } catch (e) {
+async function defects(keepPlace) {
+  const y = window.scrollY;
+  if (keepPlace !== true) S.editing = null;
+  try { await defectsInner(keepPlace === true); if (keepPlace === true) window.scrollTo(0, y); } catch (e) {
     console.error(e);
     render(nav(), h("div", { class: "card error" }, h("b", {}, "The defects list couldn't be loaded."),
       h("p", {}, /permission/.test(e.code || "")
@@ -375,15 +377,15 @@ async function defects() {
   }
 }
 
-async function defectsInner() {
-  render(nav(), h("p", { class: "muted" }, "Loading defects and photos…"));
+async function defectsInner(quiet) {
+  if (!quiet) render(nav(), h("p", { class: "muted" }, "Loading defects and photos…"));
   // Latest submitted revision per area (a reopened draft keeps showing the last certified defects).
   const latest = Object.values(latestByArea(S.subs.filter((x) => x.status === "submitted")));
   const found = [];
   await Promise.all(latest.map(async (s) => {
     for (const coll of ["results", "supplements"]) {
       const qs = await getDocs(query(collection(db, "submissions", s.id, coll), where("result", "==", "defect")));
-      qs.docs.forEach((d) => found.push({ sub: s, itemId: d.id, ...d.data(), when: d.data().updatedAt || d.data().at }));
+      qs.docs.forEach((d) => found.push({ sub: s, coll, itemId: d.id, ...d.data(), when: d.data().updatedAt || d.data().at }));
     }
   }));
   // Photos and later notes for the rooms that have defects.
@@ -404,8 +406,50 @@ async function defectsInner() {
   S.showClosed ??= false;
   const shown = found.filter((f) => S.showClosed || !isClosed(f));
 
-  const bigPhotos = (list) => list.length ? h("div", { class: "defect-photos" }, ...list.map((p) =>
-    h("figure", {}, photoLink(p.path, { thumb: false }), h("figcaption", {}, `${p.byName} · taken ${fmt(p.takenAt)}`)))) : h("p", { class: "muted small" }, "No photo.");
+  const bigPhotos = (list, sid) => list.length ? h("div", { class: "defect-photos" }, ...list.map((p) =>
+    h("figure", {}, photoLink(p.path, { thumb: false }), h("figcaption", {}, `${p.byName} · taken ${fmt(p.takenAt)} `,
+      h("button", { class: "link small noprint", onclick: () => ownerRemovePhoto(sid, p) }, "Remove photo"))))) : h("p", { class: "muted small" }, "No photo.");
+
+  // Your edits to a builder's note or verdict: saved with a change-history record, so the
+  // original wording is never lost.
+  const editNote = (f) => {
+    const box = h("div", { class: "card noprint" });
+    const verdict = h("select", {}, ...["defect", "pass", "na"].map((v) => h("option", { value: v, selected: v === f.result }, RESULT_LABEL[v])));
+    const ta = h("textarea", { rows: 4 }, f.note || "");
+    const saveBtn = h("button", { class: "primary small-btn" }, "Save");
+    saveBtn.addEventListener("click", async () => {
+      const note = ta.value.trim();
+      if (verdict.value !== "pass" && !note) return toast("A Defect or N/A needs a note.");
+      if (verdict.value === f.result && note === (f.note || "")) { S.editing = null; return defects(true); }
+      saveBtn.disabled = true;
+      const hist = doc(collection(db, "submissions", f.sub.id, "history"));
+      const batch = writeBatch(db);
+      batch.set(hist, { itemId: f.itemId, coll: f.coll, before: { result: f.result, note: f.note || "" }, after: { result: verdict.value, note }, by: auth.currentUser.uid, byName: "Owner", at: serverTimestamp() });
+      batch.update(doc(db, "submissions", f.sub.id, f.coll, f.itemId), {
+        result: verdict.value, note, editedAt: serverTimestamp(), editedBy: auth.currentUser.uid, editedByName: "Owner",
+        edits: (f.edits || 0) + 1, lastEditId: hist.id,
+      });
+      try { await batch.commit(); toast("Saved. The original is kept in the room's change history."); S.editing = null; defects(true); }
+      catch (e) { saveBtn.disabled = false; toast(e.code === "permission-denied" ? "Not saved — publish the latest firestore.rules first." : "Not saved: " + e.code); }
+    });
+    box.append(h("label", {}, "Verdict"), verdict, h("label", {}, "Note (you can rewrite or add clarification)"), ta,
+      h("div", { class: "row" }, saveBtn, h("button", { onclick: () => { S.editing = null; defects(true); } }, "Cancel")));
+    return box;
+  };
+  const editLater = (sid, ad) => {
+    const ta = h("textarea", { rows: 3 }, ad.text);
+    const saveBtn = h("button", { class: "primary small-btn" }, "Save");
+    saveBtn.addEventListener("click", async () => {
+      const text = ta.value.trim();
+      if (!text) return toast("The note can't be empty.");
+      saveBtn.disabled = true;
+      try {
+        await updateDoc(doc(db, "submissions", sid, "addenda", ad.id), { text, editedAt: serverTimestamp(), originalText: ad.originalText ?? ad.text });
+        toast("Saved. The original text is kept."); S.editing = null; defects(true);
+      } catch (e) { saveBtn.disabled = false; toast(e.code === "permission-denied" ? "Not saved — publish the latest firestore.rules first." : "Not saved: " + e.code); }
+    });
+    return h("div", { class: "card noprint" }, ta, h("div", { class: "row" }, saveBtn, h("button", { onclick: () => { S.editing = null; defects(true); } }, "Cancel")));
+  };
 
   const cards = shown.map((f, n) => {
     const key = `${f.sub.id}__${f.itemId}`;
@@ -420,12 +464,16 @@ async function defectsInner() {
         h("b", {}, `${n + 1}. ${a.name}`), h("span", { class: "muted small" }, ` · ${GROUPS.find((g) => g.id === a.group).name}`),
         h("span", { class: `badge ${t.closed ? "b-complete" : "b-reopened"}` }, t.closed ? "Closed" : "Open")),
       h("p", { class: "defect-text" }, text),
-      h("p", {}, h("b", {}, "Builder's note: "), f.note, h("span", { class: "muted small" }, ` — ${f.byName}, ${fmt(f.when)}`),
-        f.edits ? h("span", { class: "warn-text small" }, ` · edited by ${f.editedByName}, ${fmt(f.editedAt)}`) : null),
-      bigPhotos(m.photos.filter((p) => p.itemId === f.itemId && !p.addendumId)),
+      S.editing === key ? editNote(f) : h("p", {}, h("b", {}, "Note: "), f.note, h("span", { class: "muted small" }, ` — ${f.byName}, ${fmt(f.when)}`),
+        f.edits ? h("span", { class: "warn-text small" }, ` · edited by ${f.editedByName}, ${fmt(f.editedAt)}`) : null,
+        h("button", { class: "link small noprint", onclick: () => { S.editing = key; defects(true); } }, " Edit")),
+      bigPhotos(m.photos.filter((p) => p.itemId === f.itemId && !p.addendumId), f.sub.id),
       ...later.map((ad) => h("div", { class: "later" },
-        h("p", {}, h("b", {}, "Later note: "), ad.text, h("span", { class: "muted small" }, ` — ${ad.byName}, ${fmt(ad.createdAt)}`)),
-        bigPhotos(m.photos.filter((p) => p.addendumId === ad.id)))),
+        S.editing === `ad:${ad.id}` ? editLater(f.sub.id, ad) : h("p", {}, h("b", {}, "Later note: "), ad.text,
+          h("span", { class: "muted small" }, ` — ${ad.byName}, ${fmt(ad.createdAt)}`),
+          ad.editedAt ? h("span", { class: "warn-text small" }, ` · edited by you, ${fmt(ad.editedAt)}`) : null,
+          h("button", { class: "link small noprint", onclick: () => { S.editing = `ad:${ad.id}`; defects(true); } }, " Edit")),
+        bigPhotos(m.photos.filter((p) => p.addendumId === ad.id), f.sub.id))),
       h("p", { class: "print-only" }, `Fix by: ${t.fixBy || "—"} · ${t.closed ? "Closed" : "Open"}${t.comment ? ` · ${t.comment}` : ""}`),
       h("div", { class: "row noprint" },
         h("label", {}, "Fix by ", h("input", { type: "date", value: t.fixBy || "", onchange: (e) => save({ fixBy: e.target.value }) })),
@@ -440,6 +488,16 @@ async function defectsInner() {
       h("button", { onclick: () => window.print() }, "Print / PDF")),
     h("h2", { class: "print-only" }, `Defects list — ${new Date().toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" })} — ${S.showClosed ? "all" : "open"} defects (${shown.length})`),
     ...(shown.length ? cards : [h("p", { class: "muted" }, found.length ? "No open defects." : "No defects recorded.")]));
+}
+
+async function ownerRemovePhoto(sid, p) {
+  if (!confirm("Remove this photo? It disappears from the defects list, printouts and the builders' view. It stays listed in the room's change history.")) return;
+  try {
+    await updateDoc(doc(db, "submissions", sid, "photos", p.id), {
+      removed: true, removedBy: auth.currentUser.uid, removedByName: "Owner", removedAt: serverTimestamp(),
+    });
+    toast("Photo removed."); defects(true);
+  } catch (e) { toast(e.code === "permission-denied" ? "Not removed — publish the latest firestore.rules first." : "Not removed: " + e.code); }
 }
 
 // ---------- Code word ----------
