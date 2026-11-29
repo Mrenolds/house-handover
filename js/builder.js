@@ -2,7 +2,7 @@ import {
   signInAnonymously, signOut, onAuthStateChanged,
 } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
 import {
-  doc, collection, setDoc, updateDoc, getDoc, getDocsFromServer, onSnapshot, serverTimestamp, writeBatch,
+  doc, collection, setDoc, updateDoc, getDoc, getDocFromServer, getDocsFromServer, onSnapshot, serverTimestamp, writeBatch,
 } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js";
 import {
   auth, db, AREAS, h, toast, normCode, sha256, subId, latestByArea, fmt,
@@ -481,6 +481,7 @@ function newChecksSection(a, outstanding) {
   const certName = h("input", { value: S.session.name });
   const certRole = h("input", { placeholder: "e.g. Site engineer" });
   const tick = h("input", { type: "checkbox" });
+  const suppErr = h("div");
   const btn = h("button", { class: "primary" }, "Certify and submit the checks I've answered");
   btn.addEventListener("click", async () => {
     const ready = outstanding.filter((i) => D[i.id]?.result);
@@ -504,7 +505,8 @@ function newChecksSection(a, outstanding) {
       ready.forEach((i) => delete D[i.id]); keep();
       toast("Submitted and locked.");
     } catch (e) {
-      toast(e.message === "timeout" ? "No response from the server; try again." : "Submit failed: " + (e.code || e.message));
+      if (e.code === "permission-denied") explainRefusal(suppErr);
+      else toast(e.message === "timeout" ? "No response from the server; try again." : "Submit failed: " + (e.code || e.message));
       btn.disabled = false; btn.textContent = "Certify and submit the checks I've answered";
     }
   });
@@ -514,8 +516,40 @@ function newChecksSection(a, outstanding) {
     ...cards,
     h("div", { class: "card" },
       h("label", { class: "check" }, tick, " I personally carried out the checks I've answered here and the results recorded are accurate."),
-      h("label", {}, "Full name"), certName, h("label", {}, "Role"), certRole, btn),
+      h("label", {}, "Full name"), certName, h("label", {}, "Role"), certRole, btn, suppErr),
   ];
+}
+
+// When Firebase refuses a submit, find out why and say exactly what to do.
+async function explainRefusal(box) {
+  box.replaceChildren(h("div", { class: "card error" }, h("b", {}, "Not submitted — checking why…")));
+  const card = (title, text, ...buttons) => box.replaceChildren(h("div", { class: "card error" },
+    h("b", {}, title), h("p", {}, text), buttons.length ? h("div", { class: "row" }, ...buttons) : null));
+  const reSignIn = h("button", { class: "primary small-btn", onclick: () => {
+    localStorage.setItem("hv-place", JSON.stringify({ areaId: S.area.areaId, y: 0, at: Date.now() }));
+    signOut(auth);
+  } }, "Sign out and sign in again");
+  const keep = "Your answers saved so far are safe and will still be there after you sign in again.";
+  try {
+    const c = await getDocFromServer(doc(db, "codes", S.session.codeHash));
+    const d = c.exists() ? c.data() : null;
+    if (!d) return card("Not submitted: your code word is no longer valid.", `Ask the owner for the current code word, then sign in again with it. ${keep}`, reSignIn);
+    if (d.revoked) return card("Not submitted: the code word you signed in with has been cancelled by the owner.", `Ask the owner for the new code word, then sign out and sign in again with it. ${keep}`, reSignIn);
+    if (d.expiresAt?.toMillis() < Date.now()) return card(`Not submitted: your code word expired on ${fmt(d.expiresAt)}.`, `Ask the owner for a new code word, then sign in again with it. ${keep}`, reSignIn);
+  } catch { /* can't check the code; try the room */ }
+  try {
+    const sd = await getDocFromServer(doc(db, "submissions", S.area.sid));
+    if (sd.exists() && sd.data().status !== "draft") {
+      const x = sd.data();
+      return card(`This room was already submitted by ${x.certName} (${fmt(x.submittedAt)}).`,
+        "Open the room again: you'll see what's done, and any checks still to do can be answered and submitted there.",
+        h("button", { class: "primary small-btn", onclick: () => openArea(S.area.areaId) }, "Open the room"));
+    }
+  } catch (e) {
+    if (e.code === "permission-denied") return card("Not submitted: your sign-in is no longer accepted.", `Sign out and sign in again with the current code word. ${keep}`, reSignIn);
+  }
+  return card("Not submitted: the app refused it.",
+    "Check you have signal, go back, open the room again and retry. If it keeps happening, send the owner a screenshot of this message. (permission-denied)", reSignIn);
 }
 
 // ---------- Review & certify ----------
@@ -565,7 +599,7 @@ async function reviewScreen() {
       S.screen = "area"; drawArea();
     } catch (e) {
       if (e.message === "timeout") showErr("Not submitted: no response from the server.", "Your answers are safe on this phone. Check you have signal and tap Submit again.");
-      else if (e.code === "permission-denied") showErr("Not submitted: the app refused it.", "Either the code word has expired or been revoked, or this room was changed by someone else. Go back, open the room again and retry. If it keeps happening, send the owner a screenshot of this message. (permission-denied)");
+      else if (e.code === "permission-denied") explainRefusal(errBox);
       else showErr("Not submitted.", `Please try again. If it keeps happening, send the owner a screenshot of this message. (${e.code || e.message})`);
       btn.disabled = false; btn.textContent = label;
     }
