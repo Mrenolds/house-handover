@@ -93,3 +93,6 @@ button.small-btn { width: auto; padding: 10px 16px; margin-top: 0; }
 .defect-photos:has(> figure:only-child) { grid-template-columns: 1fr; }
 .defect-photos:has(> figure:only-child) img { max-height: 640px; }
 @media print { .defect-photos:has(> figure:only-child) img { max-height: 560px; } }
+.reported { border-top: 1px solid var(--line); padding: 10px 0; }
+.reported ul { margin: 4px 0; padding-left: 18px; }
+.owner-defect { border-left: 4px solid #8b6cd6; }

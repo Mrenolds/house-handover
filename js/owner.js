@@ -366,6 +366,30 @@ async function reopen(sub, keep) {
 }
 
 // ---------- Defects ----------
+// Issues people mentioned to the owner (1 Dec). Each has a best-guess room ("" = not known)
+// and words used to look for a defect that is already registered.
+const REPORTED = [
+  ["rep-01", "Missing kitchen backsplash sockets that were requested", "g-kitchen", ["socket", "backsplash"]],
+  ["rep-02", "Kitchen sockets not working", "g-kitchen", ["socket"]],
+  ["rep-03", "Kitchen counters cracked; parts falling off the wall and look poorly attached", "g-kitchen", ["counter", "worktop", "quartz", "crack"]],
+  ["rep-04", "Water pressure not good", "y-water", ["pressure"]],
+  ["rep-05", "Cabinetry work is sloppy; some cabinet doors don't open", "g-kitchen", ["cabinet", "door", "drawer"]],
+  ["rep-06", "Outdoor sink is chipped", "x-backyard", ["sink", "chip"]],
+  ["rep-07", "Water damage on ceiling", "", ["ceiling", "water", "stain", "leak", "damp"]],
+  ["rep-08", "No terrace light", "", ["terrace", "light"]],
+  ["rep-09", "Jacuzzi switch is behind the tub", "f-bed4-bath", ["jacuzzi", "switch", "tub", "bath"]],
+  ["rep-10", "Broken window glass in some rooms", "", ["window", "glass", "broken", "crack"]],
+  ["rep-11", "Toilet seat is too high (Mummy's bathroom)", "f-bed4-bath", ["toilet", "seat", "wc", "pan"]],
+  ["rep-12", "Shower slider not working (Mummy's bathroom)", "f-bed4-bath", ["shower", "slider", "rail"]],
+  ["rep-13", "Ceiling fan in Mummy's room is not fixed", "f-bed4", ["fan"]],
+  ["rep-14", "Leaking in bathroom", "", ["leak", "drip"]],
+  ["rep-15", "Washing machine drainage is not connected to anything and spills onto the terrace", "g-kitchen", ["washing", "machine", "drain", "waste"]],
+  ["rep-16", "Borehole tank filling not controlled: overflow runs down the side of the house", "y-water", ["overflow", "float", "tank", "borehole"]],
+  ["rep-17", "Fridge is dented", "g-kitchen", ["fridge", "dent"]],
+  ["rep-18", "Toilet roll holder rusting / discoloured", "", ["roll holder", "rust", "discolour"]],
+  ["rep-19", "Wall not patched after the solar wiring was run", "y-solar", ["solar", "wiring", "patch", "wall"]],
+];
+
 async function defects(keepPlace) {
   const y = window.scrollY;
   if (keepPlace !== true) S.editing = null;
@@ -401,11 +425,36 @@ async function defectsInner(quiet) {
   }));
   const track = {};
   (await getDocs(collection(db, "defects"))).docs.forEach((d) => { track[d.id] = d.data(); });
-  found.sort((x, y) => AREAS.indexOf(AREA_BY_ID[x.sub.areaId]) - AREAS.indexOf(AREA_BY_ID[y.sub.areaId]));
-  const isClosed = (f) => !!track[`${f.sub.id}__${f.itemId}`]?.closed;
-  const open = found.filter((f) => !isClosed(f)).length;
+
+  // Defects you logged yourself (reported to you), with their photos.
+  let ownerDefs = [], odProblem = null;
+  try {
+    ownerDefs = (await getDocs(collection(db, "ownerDefects"))).docs.map((d) => ({ id: d.id, ...d.data() }));
+    await Promise.all(ownerDefs.map(async (o) => {
+      o.photos = (await getDocs(collection(db, "ownerDefects", o.id, "photos"))).docs.map((d) => ({ id: d.id, ...d.data() })).filter((p) => !p.removed);
+    }));
+  } catch (e) { odProblem = e.code || e.message; }
+
+  // For spotting duplicates: defects in rooms still in progress too.
+  const drafts = Object.values(S.latest).filter((x) => x.status === "draft");
+  const draftFound = [];
+  await Promise.all(drafts.map(async (s) => {
+    try {
+      const qs = await getDocs(query(collection(db, "submissions", s.id, "results"), where("result", "==", "defect")));
+      qs.docs.forEach((d) => draftFound.push({ sub: s, itemId: d.id, ...d.data() }));
+    } catch { /* ignore */ }
+  }));
+
+  // One list: builders' defects and yours, in room order ("no room yet" last).
+  const order = (areaId) => (areaId && AREA_BY_ID[areaId] ? AREAS.indexOf(AREA_BY_ID[areaId]) : 9999);
+  const entries = [
+    ...found.map((f) => ({ kind: "builder", f, key: `${f.sub.id}__${f.itemId}`, areaId: f.sub.areaId })),
+    ...ownerDefs.filter((o) => !o.dismissed).map((o) => ({ kind: "owner", o, key: `od__${o.id}`, areaId: o.areaId })),
+  ].sort((x, y) => order(x.areaId) - order(y.areaId));
+  const isClosed = (e) => !!track[e.key]?.closed;
+  const open = entries.filter((e) => !isClosed(e)).length;
   S.showClosed ??= false;
-  const shown = found.filter((f) => S.showClosed || !isClosed(f));
+  const shown = entries.filter((e) => S.showClosed || !isClosed(e));
 
   const bigPhotos = (list, sid) => list.length ? h("div", { class: "defect-photos" }, ...list.map((p) =>
     h("figure", {}, photoLink(p.path, { thumb: false }), h("figcaption", {}, `${p.byName} · taken ${fmt(p.takenAt)} `,
@@ -452,7 +501,13 @@ async function defectsInner(quiet) {
     return h("div", { class: "card noprint" }, ta, h("div", { class: "row" }, saveBtn, h("button", { onclick: () => { S.editing = null; defects(true); } }, "Cancel")));
   };
 
-  const cards = shown.map((f, n) => {
+  const cards = shown.map((e, n) => e.kind === "owner" ? ownerCard(e.o, n, track[e.key] || {}, e.key, bigOwnerPhotos) : builderCard(e.f, n));
+  function bigOwnerPhotos(o) {
+    return o.photos.length ? h("div", { class: "defect-photos" }, ...o.photos.map((p) =>
+      h("figure", {}, photoLink(p.path, { thumb: false }), h("figcaption", {}, `Owner · taken ${fmt(p.takenAt)} `,
+        h("button", { class: "link small noprint", onclick: () => removeOwnerDefPhoto(o.id, p) }, "Remove photo"))))) : h("p", { class: "muted small" }, "No photo yet.");
+  }
+  function builderCard(f, n) {
     const key = `${f.sub.id}__${f.itemId}`;
     const t = track[key] || {};
     const a = AREA_BY_ID[f.sub.areaId];
@@ -481,11 +536,51 @@ async function defectsInner(quiet) {
         h("label", {}, "Fix by ", h("input", { type: "date", value: t.fixBy || "", onchange: (e) => save({ fixBy: e.target.value }) })),
         h("label", { class: "check" }, h("input", { type: "checkbox", checked: !!t.closed, onchange: (e) => save({ closed: e.target.checked }).then(defects) }), " Closed"),
         h("input", { value: t.comment || "", placeholder: "Comment", onchange: (e) => save({ comment: e.target.value }) })));
+  }
+
+  const handled = new Set(ownerDefs.map((o) => o.id));
+  const pending = REPORTED.filter(([id]) => !handled.has(id));
+  const allBuilderDefects = [...found, ...draftFound];
+  const matchesFor = ([, , areaId, words]) => allBuilderDefects.filter((f) => {
+    const hay = `${itemsFor(f.sub.areaId, S.extras, { includeRetired: true }).find((i) => i.id === f.itemId)?.text || ""} ${f.note || ""}`.toLowerCase();
+    const wordHit = words.some((w) => hay.includes(w));
+    return areaId ? f.sub.areaId === areaId && wordHit : words.filter((w) => hay.includes(w)).length >= 2;
   });
+  const roomSelect = (value) => h("select", {}, h("option", { value: "" }, "No room / not sure"),
+    ...GROUPS.map((g) => h("optgroup", { label: g.name }, ...AREAS.filter((a) => a.group === g.id).map((a) => h("option", { value: a.id, selected: a.id === value }, a.name)))));
+  const reportedPanel = pending.length ? h("details", { class: "card noprint", open: true },
+    h("summary", {}, `Issues reported to you — ${pending.length} to check`),
+    h("p", { class: "muted small" }, "For each one, look at the possible matches. If it's already in the list, tap Already registered. Otherwise check the room and tap Add to defects; you can add photos once it's added."),
+    ...pending.map((r) => {
+      const [id, text, areaId] = r;
+      const sel = roomSelect(areaId);
+      const m = matchesFor(r);
+      return h("div", { class: "reported" },
+        h("b", {}, text),
+        h("div", { class: "small" }, m.length
+          ? h("div", {}, h("span", { class: "warn-text" }, `Possible match${m.length > 1 ? "es" : ""}: `),
+            h("ul", {}, ...m.map((f) => h("li", {}, `${AREA_BY_ID[f.sub.areaId].name} — `,
+              itemsFor(f.sub.areaId, S.extras, { includeRetired: true }).find((i) => i.id === f.itemId)?.text.slice(0, 60) || f.itemId, `: “${f.note}” (${f.byName}${f.sub.status === "draft" ? ", not yet submitted" : ""})`))))
+          : h("span", { class: "muted" }, "No matching defect found in the report.")),
+        h("div", { class: "row" }, h("span", { class: "small" }, "Room:"), sel,
+          h("button", { class: "primary small-btn", onclick: () => addOwnerDefect(id, text, sel.value, "reported") }, "Add to defects"),
+          h("button", { onclick: () => addOwnerDefect(id, text, sel.value, "reported", true) }, "Already registered")));
+    })) : null;
+  const newSel = roomSelect("");
+  const newText = h("textarea", { rows: 2, placeholder: "Describe the defect" });
+  const addPanel = h("details", { class: "card noprint" }, h("summary", {}, "Add a defect yourself"),
+    h("label", {}, "Room"), newSel, h("label", {}, "Defect"), newText,
+    h("button", { class: "primary small-btn", onclick: () => {
+      if (newText.value.trim().length < 4) return toast("Describe the defect first.");
+      addOwnerDefect(doc(collection(db, "ownerDefects")).id, newText.value.trim(), newSel.value, "owner");
+    } }, "Add to defects"));
 
   render(nav(),
+    odProblem ? h("div", { class: "card error noprint" }, h("b", {}, "Your own defects couldn't be loaded."),
+      h("p", {}, /permission/.test(odProblem) ? "Publish the latest firestore.rules (Firestore Database → Rules → Publish), then reload." : odProblem)) : null,
+    reportedPanel, addPanel,
     h("div", { class: "row noprint" },
-      h("p", {}, `${found.length} defects recorded, ${open} open.`),
+      h("p", {}, `${entries.length} defects recorded, ${open} open.`),
       h("label", { class: "check" }, h("input", { type: "checkbox", checked: S.showClosed, onchange: (e) => { S.showClosed = e.target.checked; defects(); } }), " Show closed"),
       h("button", { onclick: () => window.print() }, "Print / PDF")),
     h("h2", { class: "print-only" }, `Defects list — ${new Date().toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" })} — ${S.showClosed ? "all" : "open"} defects (${shown.length})`),
@@ -517,6 +612,91 @@ function ownerAddPhoto(sid, itemId) {
     }
   });
   input.click();
+}
+
+// ---- Defects you log yourself ----
+async function addOwnerDefect(id, text, areaId, source, alreadyRegistered = false) {
+  try {
+    await setDoc(doc(db, "ownerDefects", id), {
+      text, areaId: areaId || "", source, dismissed: alreadyRegistered, createdAt: serverTimestamp(),
+    });
+    toast(alreadyRegistered ? "Marked as already registered." : "Added to the defects list — you can add photos to it now.");
+    defects(true);
+  } catch (e) { toast(e.code === "permission-denied" ? "Not saved — publish the latest firestore.rules first." : "Not saved: " + e.code, 6000); }
+}
+
+function ownerCard(o, n, t, key, photosOf) {
+  const a = o.areaId ? AREA_BY_ID[o.areaId] : null;
+  const save = (patch) => setDoc(doc(db, "defects", key), { ...patch, updatedAt: serverTimestamp() }, { merge: true }).catch((e) => toast(e.code));
+  const editing = S.editing === key;
+  let body;
+  if (editing) {
+    const sel = h("select", {}, h("option", { value: "" }, "No room / not sure"),
+      ...GROUPS.map((g) => h("optgroup", { label: g.name }, ...AREAS.filter((x) => x.group === g.id).map((x) => h("option", { value: x.id, selected: x.id === o.areaId }, x.name)))));
+    const ta = h("textarea", { rows: 3 }, o.text);
+    body = h("div", { class: "card noprint" }, h("label", {}, "Room"), sel, h("label", {}, "Defect"), ta,
+      h("div", { class: "row" },
+        h("button", { class: "primary small-btn", onclick: async () => {
+          try {
+            await updateDoc(doc(db, "ownerDefects", o.id), { text: ta.value.trim() || o.text, areaId: sel.value, editedAt: serverTimestamp() });
+            S.editing = null; defects(true);
+          } catch (e) { toast("Not saved: " + e.code); }
+        } }, "Save"),
+        h("button", { onclick: () => { S.editing = null; defects(true); } }, "Cancel"),
+        h("button", { class: "link", onclick: async () => {
+          if (!confirm("Take this off the defects list (e.g. a duplicate or not a defect)? It's kept on record.")) return;
+          await updateDoc(doc(db, "ownerDefects", o.id), { dismissed: true, editedAt: serverTimestamp() }).catch((e) => toast(e.code));
+          S.editing = null; defects(true);
+        } }, "Not a defect / duplicate")));
+  } else {
+    body = h("p", { class: "defect-text" }, o.text, h("button", { class: "link small noprint", onclick: () => { S.editing = key; defects(true); } }, " Edit"));
+  }
+  return h("div", { class: `card defect-card owner-defect${t.closed ? " closed" : ""}` },
+    h("div", { class: "defect-head" },
+      h("b", {}, `${n + 1}. ${a ? a.name : "No room yet"}`), a ? h("span", { class: "muted small" }, ` · ${GROUPS.find((g) => g.id === a.group).name}`) : null,
+      h("span", { class: "badge b-new" }, o.source === "reported" ? "Reported to owner" : "Added by owner"),
+      h("span", { class: `badge ${t.closed ? "b-complete" : "b-reopened"}` }, t.closed ? "Closed" : "Open")),
+    body,
+    h("p", { class: "muted small" }, `Logged by you, ${fmt(o.createdAt)}`),
+    photosOf(o),
+    h("button", { class: "btn small noprint", onclick: () => ownerAddPhotoOD(o.id) }, "Add photo"),
+    h("p", { class: "print-only" }, `Fix by: ${t.fixBy || "—"} · ${t.closed ? "Closed" : "Open"}${t.comment ? ` · ${t.comment}` : ""}`),
+    h("div", { class: "row noprint" },
+      h("label", {}, "Fix by ", h("input", { type: "date", value: t.fixBy || "", onchange: (e) => save({ fixBy: e.target.value }) })),
+      h("label", { class: "check" }, h("input", { type: "checkbox", checked: !!t.closed, onchange: (e) => save({ closed: e.target.checked }).then(() => defects(true)) }), " Closed"),
+      h("input", { value: t.comment || "", placeholder: "Comment", onchange: (e) => save({ comment: e.target.value }) })));
+}
+
+function ownerAddPhotoOD(odId) {
+  const input = h("input", { type: "file", accept: "image/*", multiple: true, hidden: true });
+  input.addEventListener("change", async () => {
+    const files = [...input.files];
+    if (!files.length) return;
+    toast(`Uploading ${files.length} photo${files.length > 1 ? "s" : ""}…`, 6000);
+    const meta = { contentType: "image/jpeg", cacheControl: "private, max-age=31536000" };
+    try {
+      for (const f of files) {
+        const pref = doc(collection(db, "ownerDefects", odId, "photos"));
+        const path = `photos/od-${odId}/${auth.currentUser.uid}_${pref.id}.jpg`;
+        const full = await compress(f);
+        await uploadBytes(ref(storage, path.replace(/\.jpg$/, "_t.jpg")), await compress(f, 360, 0.7), meta);
+        await uploadBytes(ref(storage, path), full, meta);
+        await setDoc(pref, { path, takenAt: new Date(f.lastModified || Date.now()), uploadedAt: serverTimestamp() });
+      }
+      toast("Photo added."); defects(true);
+    } catch (e) {
+      toast(/unauthorized|permission/.test(e.code || "") ? "Not added — publish the latest firestore.rules and storage.rules first." : "Not added: " + (e.code || e.message), 6000);
+    }
+  });
+  input.click();
+}
+
+async function removeOwnerDefPhoto(odId, p) {
+  if (!confirm("Remove this photo?")) return;
+  try {
+    await updateDoc(doc(db, "ownerDefects", odId, "photos", p.id), { removed: true, removedAt: serverTimestamp() });
+    defects(true);
+  } catch (e) { toast("Not removed: " + e.code); }
 }
 
 async function ownerRemovePhoto(sid, p) {

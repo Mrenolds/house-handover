@@ -268,6 +268,36 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // ---- Defects the owner logs (e.g. reported by family), with the owner's photos ----
+    match /ownerDefects/{oid} {
+      allow read: if isOwner();
+      allow create: if isOwner()
+        && request.resource.data.keys().hasOnly(['text', 'areaId', 'source', 'dismissed', 'createdAt'])
+        && request.resource.data.text is string && request.resource.data.text.size() > 0 && request.resource.data.text.size() <= 2000
+        && request.resource.data.areaId is string
+        && request.resource.data.source in ['reported', 'owner']
+        && request.resource.data.dismissed is bool
+        && request.resource.data.createdAt == request.time;
+      allow update: if isOwner()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['text', 'areaId', 'dismissed', 'editedAt'])
+        && request.resource.data.text is string && request.resource.data.text.size() > 0
+        && request.resource.data.editedAt == request.time;
+      allow delete: if false;
+
+      match /photos/{pid} {
+        allow read: if isOwner();
+        allow create: if isOwner()
+          && request.resource.data.keys().hasOnly(['path', 'takenAt', 'uploadedAt'])
+          && request.resource.data.path == 'photos/od-' + oid + '/' + request.auth.uid + '_' + pid + '.jpg'
+          && request.resource.data.uploadedAt == request.time;
+        allow update: if isOwner()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['removed', 'removedAt'])
+          && request.resource.data.removed == true
+          && request.resource.data.removedAt == request.time;
+        allow delete: if false;
+      }
+    }
+
     // ---- Owner's records ----
     match /reviews/{rid} {
       allow read: if isOwner();
