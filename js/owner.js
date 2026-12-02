@@ -7,9 +7,10 @@ import {
 } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js";
 import { ref, getDownloadURL, uploadBytes } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-storage.js";
 import { compress } from "./photos.js";
+import { buildPdf } from "./pdf.js";
 import {
   auth, db, storage, AREAS, h, toast, normCode, sha256, subId, latestByArea, fmt,
-  fingerprint, statusBadge, RESULT_LABEL, itemsFor, outstandingItems, APP_VERSION, photoLink,
+  fingerprint, statusBadge, RESULT_LABEL, itemsFor, outstandingItems, APP_VERSION, photoLink, photoUrl,
 } from "./common.js";
 import { GROUPS, AREA_BY_ID, CHECKLIST_VERSION, TARGETS, areasForTarget } from "./checklist.js";
 import { OWNER_EMAIL, CODE_VALID_DAYS } from "./config.js";
@@ -501,6 +502,7 @@ async function defectsInner(quiet) {
     return h("div", { class: "card noprint" }, ta, h("div", { class: "row" }, saveBtn, h("button", { onclick: () => { S.editing = null; defects(true); } }, "Cancel")));
   };
 
+  S.pdfSource = { shown, track, media };
   const cards = shown.map((e, n) => e.kind === "owner" ? ownerCard(e.o, n, track[e.key] || {}, e.key, bigOwnerPhotos) : builderCard(e.f, n));
   function bigOwnerPhotos(o) {
     return o.photos.length ? h("div", { class: "defect-photos" }, ...o.photos.map((p) =>
@@ -582,7 +584,8 @@ async function defectsInner(quiet) {
     h("div", { class: "row noprint" },
       h("p", {}, `${entries.length} defects recorded, ${open} open.`),
       h("label", { class: "check" }, h("input", { type: "checkbox", checked: S.showClosed, onchange: (e) => { S.showClosed = e.target.checked; defects(); } }), " Show closed"),
-      h("button", { onclick: () => window.print() }, "Print / PDF")),
+      h("button", { class: "primary small-btn", onclick: downloadDefectsPdf }, "Download PDF"),
+      h("button", { onclick: printDefects }, "Print")),
     h("h2", { class: "print-only" }, `Defects list — ${new Date().toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" })} — ${S.showClosed ? "all" : "open"} defects (${shown.length})`),
     ...(shown.length ? cards : [h("p", { class: "muted" }, found.length ? "No open defects." : "No defects recorded.")]));
 }
@@ -612,6 +615,103 @@ function ownerAddPhoto(sid, itemId) {
     }
   });
   input.click();
+}
+
+// ---- Defects as a PDF file (built in the browser; works on phones) ----
+async function photoBytes(path) {
+  try {
+    const url = await photoUrl(path);
+    if (!url) return { bytes: null, url: null };
+    const r = await fetch(url);
+    if (!r.ok) throw new Error(String(r.status));
+    return { bytes: new Uint8Array(await r.arrayBuffer()), url };
+  } catch {
+    return { bytes: null, url: await photoUrl(path).catch(() => null), failed: true };
+  }
+}
+
+async function downloadDefectsPdf(ev) {
+  const btn = ev?.target;
+  const src = S.pdfSource;
+  if (!src) return;
+  if (btn) { btn.disabled = true; btn.textContent = "Preparing PDF…"; }
+  try {
+    const today = new Date().toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" });
+    const blocks = [
+      { type: "title", text: `Defects list — ${today} — ${S.showClosed ? "all" : "open"} defects (${src.shown.length})` },
+      { type: "p", text: "From the house handover app. Each defect shows its location, the check, notes and photos. Tap a photo to open it full size.", size: 9, color: [0.4, 0.4, 0.38] },
+      { type: "gap", h: 4 },
+    ];
+    let photosDone = 0, photosFailed = 0;
+    const total = src.shown.reduce((n, e) => n + (e.kind === "owner" ? e.o.photos.length
+      : (src.media[e.f.sub.id]?.photos || []).filter((p) => p.itemId === e.f.itemId).length), 0);
+    const progress = () => { if (btn) btn.textContent = `Preparing PDF… ${photosDone}/${total} photos`; };
+    const photoBlock = async (list, captionOf) => {
+      const items = [];
+      for (const p of list) {
+        const r = await photoBytes(p.path);
+        if (r.failed) photosFailed++;
+        photosDone++; progress();
+        items.push({ bytes: r.bytes, url: r.url, caption: captionOf(p) });
+      }
+      return items.length ? [{ type: "photos", items }] : [];
+    };
+    for (const [n, e] of src.shown.entries()) {
+      const t = src.track[e.key] || {};
+      const tag = t.closed ? "CLOSED" : "OPEN";
+      const tagColor = t.closed ? [0.18, 0.49, 0.31] : [0.48, 0.18, 0.11];
+      const fixLine = `Fix by: ${t.fixBy || "—"}  ·  ${t.closed ? "Closed" : "Open"}${t.comment ? `  ·  Comment: ${t.comment}` : ""}`;
+      if (e.kind === "owner") {
+        const o = e.o, a = o.areaId ? AREA_BY_ID[o.areaId] : null;
+        blocks.push({ type: "h", text: `${n + 1}. ${a ? `${a.name} · ${GROUPS.find((g) => g.id === a.group).name}` : "No room yet"}`, tag, tagColor });
+        blocks.push({ type: "p", text: o.text, bold: true, size: 10.5 });
+        blocks.push({ type: "p", text: `${o.source === "reported" ? "Reported to the owner" : "Added by the owner"}, ${fmt(o.createdAt)}`, size: 8.5, color: [0.4, 0.4, 0.38] });
+        blocks.push(...await photoBlock(o.photos, (p) => `Owner · taken ${fmt(p.takenAt)}`));
+        blocks.push({ type: "p", text: fixLine, size: 9 });
+      } else {
+        const f = e.f, a = AREA_BY_ID[f.sub.areaId];
+        const m = src.media[f.sub.id] || { photos: [], addenda: [] };
+        const text = itemsFor(a.id, S.extras, { includeRetired: true }).find((i) => i.id === f.itemId)?.text || f.itemId;
+        blocks.push({ type: "h", text: `${n + 1}. ${a.name} · ${GROUPS.find((g) => g.id === a.group).name}`, tag, tagColor });
+        blocks.push({ type: "p", text, bold: true, size: 10.5 });
+        blocks.push({ type: "p", text: `Note: ${f.note} — ${f.byName}, ${fmt(f.when)}${f.edits ? ` (edited by ${f.editedByName}, ${fmt(f.editedAt)})` : ""}` });
+        blocks.push(...await photoBlock(m.photos.filter((p) => p.itemId === f.itemId && !p.addendumId), (p) => `${p.byName} · taken ${fmt(p.takenAt)}`));
+        for (const ad of m.addenda.filter((x) => x.itemId === f.itemId)) {
+          blocks.push({ type: "p", text: `Later note: ${ad.text} — ${ad.byName}, ${fmt(ad.createdAt)}`, indent: 10 });
+          blocks.push(...await photoBlock(m.photos.filter((p) => p.addendumId === ad.id), (p) => `${p.byName} · taken ${fmt(p.takenAt)}`));
+        }
+        blocks.push({ type: "p", text: fixLine, size: 9 });
+      }
+      blocks.push({ type: "gap", h: 6 });
+    }
+    const bytes = buildPdf(blocks, { footer: `House handover — defects — ${today}` });
+    const url = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
+    const name = `Defects-${new Date().toISOString().slice(0, 10)}.pdf`;
+    const a = h("a", { href: url, download: name });
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    if (photosFailed) {
+      alert(`The PDF is downloaded, but ${photosFailed} photo${photosFailed > 1 ? "s" : ""} could not be put inside it, so ${photosFailed > 1 ? "they appear" : "it appears"} as "tap to open" links. ` +
+        "This needs a one-time Firebase setting (see the setup notes from Claude).");
+    } else toast("PDF downloaded.");
+  } catch (e) {
+    console.error(e);
+    toast("Couldn't make the PDF: " + (e.message || e), 6000);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "Download PDF"; }
+  }
+}
+
+// Print: make sure every photo has loaded first (phones load lazily), then print.
+async function printDefects() {
+  const imgs = [...document.querySelectorAll(".defect-photos img")];
+  imgs.forEach((i) => { i.loading = "eager"; });
+  toast("Loading photos for printing…");
+  await Promise.race([
+    Promise.all(imgs.map((i) => (i.complete && i.src) ? null : new Promise((r) => { i.addEventListener("load", r, { once: true }); i.addEventListener("error", r, { once: true }); }))),
+    new Promise((r) => setTimeout(r, 15000)),
+  ]);
+  window.print();
 }
 
 // ---- Defects you log yourself ----

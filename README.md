@@ -54,6 +54,20 @@ After a minute the app is live at:
 - Firebase console → **App Check** → register the web app with reCAPTCHA Enterprise and enforce it for
   Firestore and Storage. This stops scripts outside the app from even trying code words.
 
+### 7. Let the PDF include photos (one time, 2 minutes, on a computer)
+The Defects tab's **Download PDF** builds the PDF in the browser. To put the photos inside it, the
+browser must be allowed to read the photo files. Firebase blocks that until you allow your site:
+1. Open [console.cloud.google.com](https://console.cloud.google.com) with the owner Google account and
+   pick the project **house-handover-85bab** at the top.
+2. Click the **Activate Cloud Shell** icon (a `>_` box, top right). A terminal opens at the bottom.
+3. Paste this and press Enter:
+   ```
+   echo '[{"origin":["https://mrenolds.github.io"],"method":["GET"],"maxAgeSeconds":3600}]' > cors.json && gcloud storage buckets update gs://house-handover-85bab.firebasestorage.app --cors-file=cors.json
+   ```
+4. If asked to authorise, click **Authorise**. It finishes with "Updating …completed".
+Until this is done, the PDF still downloads, with photos as "tap to open" links. This only allows
+reading files from your own site; the storage rules still decide who may see them.
+
 ## Running the handover
 1. Open `owner.html`, sign in with Google, go to **Code word → Issue new code word**. Copy it (it is shown only once).
 2. Send the team the app link and the code word, ideally in two separate messages.

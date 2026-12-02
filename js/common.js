@@ -18,7 +18,7 @@ export const db = initializeFirestore(app, {
 export const storage = getStorage(app);
 
 // Shown in the page headers so you can tell which version is loaded.
-export const APP_VERSION = "1.18 (1 Dec)";
+export const APP_VERSION = "1.19 (2 Dec)";
 
 export const RESULT_LABEL = { pass: "Pass", defect: "Defect", na: "N/A" };
 
